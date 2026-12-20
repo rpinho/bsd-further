@@ -1,0 +1,127 @@
+name: Build shard
+description: Compile a set of modules with scripts/claude/build.py on top of the objects of earlier jobs and runs.
+inputs:
+  minutes:
+    description: Minutes after which no new module is started
+    default: '22'
+  roots:
+    description: Root modules, separated by spaces (default, the module of weakBSD)
+    default: ''
+  roots-file:
+    description: File with one root module per line
+    default: ''
+  base-runs:
+    description: Ids of earlier runs whose objects are used, oldest first
+    default: ''
+  tag:
+    description: When set, new objects and a manifest are uploaded as obj-TAG and man-TAG
+    default: ''
+runs:
+  using: composite
+  steps:
+    - name: Install Lean
+      shell: bash
+      working-directory: ${{ runner.temp }}
+      run: |
+        curl --fail --location --retry 3 -o lean.tar.zst https://github.com/leanprover/lean4/releases/download/v4.34.1/lean-4.34.1-linux.tar.zst
+        echo '47bf4bbd78f70c2e9670598ab7124d92b6efb7330ff33e5fbb4030f6fd72e4e4  lean.tar.zst' | sha256sum --check
+        tar --zstd -xf lean.tar.zst
+        rm lean.tar.zst
+        echo "$PWD/lean-4.34.1-linux/bin" >> "$GITHUB_PATH"
+    - name: Fetch Mathlib objects
+      shell: bash
+      run: |
+        for i in 1 2 3; do lake exe cache get > "$RUNNER_TEMP/cache.log" 2>&1 && break; tail -5 "$RUNNER_TEMP/cache.log"; sleep 30; done
+        tail -2 "$RUNNER_TEMP/cache.log"
+        ls -d .lake/packages/*/.lake/build/lib/lean | wc -l
+    - name: Objects of this run
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      continue-on-error: true
+      with:
+        pattern: obj-*
+        path: ${{ runner.temp }}/prev/zz-this-run
+    - name: Objects of base runs
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        BASES: ${{ inputs.base-runs }}
+      run: |
+        i=0
+        for r in $BASES; do
+          i=$((i+1)); d="$RUNNER_TEMP/prev/$(printf 'b%03d' "$i")"
+          case "$r" in
+            *:*) bash scripts/claude/fetch.sh artifact "${r##*:}" "$d" ;;
+            *)   bash scripts/claude/fetch.sh run "$r" 'obj-*' "$d" ;;
+          esac
+        done
+    - name: Build
+      shell: bash
+      env:
+        ROOTS: ${{ inputs.roots }}
+        ROOTS_FILE: ${{ inputs.roots-file }}
+        MINUTES: ${{ inputs.minutes }}
+      run: |
+        mkdir -p out
+        if [ -d "$RUNNER_TEMP/prev" ]; then
+          find "$RUNNER_TEMP/prev" -name '*.tar.zst' | sort > "$RUNNER_TEMP/prev.txt"
+          while read -r f; do
+            # out.tar.zst is the single file of a whole build and carries the leading folder
+            if [ "$(basename "$f")" = out.tar.zst ]; then tar --zstd -xf "$f" -C out --strip-components=1; else tar --zstd -xf "$f" -C out; fi
+            rm -f "$f"
+          done < "$RUNNER_TEMP/prev.txt"
+        fi
+        echo "restored $(find out -name '*.stamp' | wc -l) modules"
+        export BSD_LEAN="$(command -v lean)"
+        export BSD_DEPS="$(ls -d "$PWD"/.lake/packages/*/.lake/build/lib/lean | paste -sd:)"
+        args=()
+        if [ -n "$ROOTS_FILE" ]; then args+=(--roots-file "$ROOTS_FILE"); fi
+        if [ -z "$ROOTS$ROOTS_FILE" ]; then ROOTS=OAI.NumberTheory.BSD.WeakBSD; fi
+        if [ -f scripts/claude/keep-going ]; then args+=(--keep-going); fi
+        python3 scripts/claude/build.py . out --jobs 4 --threads 2 --min-mem 2 --skip-missing --deadline "$MINUTES" \
+          --manifest "$RUNNER_TEMP/manifest.json" "${args[@]}" $ROOTS | tail -60 || true
+        python3 scripts/claude/summary.py out >> "$GITHUB_STEP_SUMMARY" || true
+        df -h / | tail -1
+    - name: Pack
+      if: ${{ inputs.tag != '' }}
+      shell: bash
+      env:
+        TAG: ${{ inputs.tag }}
+      run: |
+        mkdir -p "$RUNNER_TEMP/obj" "$RUNNER_TEMP/man/logs"
+        python3 - <<'PY'
+        import json, os, shutil
+        t = os.environ['RUNNER_TEMP']; tag = os.environ['TAG']; run = os.environ['GITHUB_RUN_ID']
+        try:
+            m = json.load(open(t + '/manifest.json'))
+        except (OSError, ValueError):
+            m = {'records': {}, 'failed': {}, 'compiled': [], 'files': []}
+        open(t + '/files.txt', 'w').write(''.join(f + '\n' for f in m.pop('files', [])))
+        json.dump(m, open(f'{t}/man/man-{run}-{tag}.json', 'w'))
+        for mod in (list(m.get('failed', {})) + list(m.get('kept', {})))[:120]:
+            try:
+                lines = open(f'out/logs/{mod}.log', errors='replace').readlines()[:120]
+                open(f'{t}/man/logs/{mod}.log', 'w').writelines(lines)
+            except OSError:
+                pass
+        print(len(m.get('compiled', [])), 'compiled,', len(m.get('failed', {})), 'failed,', len(m.get('kept', {})), 'with errors but an object,', m.get('wall'), 's wall,', m.get('secs'), 's of compiling')
+        PY
+        if [ -n "$(ls out/logs 2>/dev/null | head -1)" ]; then   # compiler output of every module that printed any
+          tar -C out/logs -I 'zstd -T0 -9' -cf "$RUNNER_TEMP/man/warn-$GITHUB_RUN_ID-$TAG.tar.zst" .
+        fi
+        tar -C out -T "$RUNNER_TEMP/files.txt" -I 'zstd -T0 -6' -cf "$RUNNER_TEMP/obj/obj-$GITHUB_RUN_ID-$TAG.tar.zst"
+        ls -la "$RUNNER_TEMP/obj"
+    - name: Upload manifest
+      if: ${{ inputs.tag != '' }}
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      with:
+        name: man-${{ inputs.tag }}
+        path: ${{ runner.temp }}/man
+        retention-days: 30
+    - name: Upload objects
+      if: ${{ inputs.tag != '' }}
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      with:
+        name: obj-${{ inputs.tag }}
+        path: ${{ runner.temp }}/obj
+        compression-level: 0
+        retention-days: 30
